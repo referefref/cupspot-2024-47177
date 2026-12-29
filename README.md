@@ -8,7 +8,7 @@ This project implements a honeypot for capturing attempted exploitations of vuln
 
 CUPS is a standards-based, open-source printing system used widely across various UNIX-like operating systems. The `cups-filters` package provides essential backends, filters, and utilities for CUPS 2.x on non-Mac OS systems. The critical flaw exploited in CVE-2024-47177 is the improper handling of the `FoomaticRIPCommandLine`, which can be leveraged in conjunction with other logic bugs, such as those described in **CVE-2024-47176**, to execute arbitrary commands on the host system.
 
-This honeypot is designed to log exploit attempts by monitoring incoming print job requests and inspecting them for suspicious attributes, specifically focusing on the `printer-privacy-policy-uri` that may contain commands.
+This honeypot answers print requests like a CUPS server with one queue, records them, and raises an alert when an attribute of a request carries a PPD command line, as `printer-privacy-policy-uri` does in the published attack.
 
 ### Special Note
 
@@ -16,18 +16,18 @@ This project is inspired by the initial disclosure by [EvilSocket](https://www.e
 
 ## Features
 
-- **Passive Monitoring**: The honeypot can run in a passive mode, listening for incoming print job requests without actively targeting a specific host.
-- **Exploit Detection**: Captures and logs attempts to exploit the CUPS vulnerabilities by examining the attributes of print job requests.
-- **Random Printer Configuration**: Automatically selects a random printer driver and generates a random printer name using available PPDs on the system.
-- **UDP Packet Sending**: Optionally, it can send browsing packets to a specified target host, simulating a networked printer advertisement.
+- **Decoy queue in the real CUPS scheduler**: at the first start CUPSpot invents a printer (model, matching driver from `lpinfo -m`, location, queue name and USB device address with a serial number) and adds it to the local CUPS. The queue is remembered in `cupspot_queue.json` and reused at the next start; `--new-queue` replaces it. Queues named `Printer_XXXXXXXX` on `/dev/null`, which earlier versions left behind at every start, are removed.
+- **A listener that answers like CUPS**: HTTP/1.1 and IPP on TCP 12345 (or `--port`), as a CUPS server with that queue and with its web interface switched off. Printer attributes, the PPD file, the driver list and the static pages are read once from the CUPS on the same host at start-up. Jobs are accepted, appear in the job list for a while and are thrown away. Administrative operations get the "Upgrade Required" answer that CUPS gives.
+- **Exploit detection**: the attributes of every request are parsed and searched for `FoomaticRIPCommandLine` and injected PPD filter lines. A hit is printed as `[ALERT]` and written to `honeypot_exploit.log`.
+- **Request log** (optional): `--requests FILE` writes one JSON record per request with the source, headers, IPP operation and attributes. The file is rotated at 10 MB, five old files are kept.
+
+Nothing a client sends is printed, run or passed on to CUPS. The listener serves at most 100 connections at once and 20 from one address, closes idle ones after 60 seconds, refuses bodies over 64 MB and remembers at most 500 jobs, in memory only.
 
 ## Requirements
 
-To run this honeypot, ensure you have the following dependencies installed:
-
-- Ubuntu 23.x (tested)
-- CUPS installed on your system
-- The `cups` and `subprocess` Python libraries (included in standard Python installations)
+- Linux with CUPS (tested on Debian 12 with CUPS 2.4.2 and Python 3.11)
+- [pycups](https://pypi.org/project/pycups/), which needs a C compiler and the CUPS and Python headers to install
+- The right to add a printer: root, or a user in the `lpadmin` group
 
 ## Installation
 
@@ -38,31 +38,45 @@ To run this honeypot, ensure you have the following dependencies installed:
    ```
 ## Usage
 
-To run the honeypot, execute the following command:
-
 ```bash
-python3 cupspot.py <LOCAL_HOST> [TARGET_HOST]
-#<LOCAL_HOST>: The local address where the honeypot will listen for incoming print requests.
-#[TARGET_HOST]: (Optional) The IP address of a target host to which browsing packets will be sent.
-                #If omitted, the honeypot will run in passive mode.
+python3 cupspot.py <LOCAL_HOST> [options]
+#<LOCAL_HOST>: The local address where the honeypot will listen for incoming print requests (0.0.0.0 for all).
 ```
 
-## Example
+| Option | Default | Meaning |
+|---|---|---|
+| `--port PORT` | `12345` | Listener port. CUPS itself uses 631, see below. |
+| `--state FILE` | `cupspot_queue.json` | File that remembers the decoy queue and the next job number |
+| `--new-queue` | off | Replace the remembered queue with a new one |
+| `--requests FILE` | off | Write one JSON record per request to `FILE` |
 
-Run the honeypot and send packets to a specific target:
+Run it on all addresses:
 
 ```bash
-python3 cupspot.py 127.0.0.1 192.168.1.100
+python3 cupspot.py 0.0.0.0 --requests requests.jsonl
 ```
 
-Or run it in passive mode:
+To use the port scanners look at, remove the `Listen localhost:631` line from `/etc/cups/cupsd.conf` so that CUPS only uses its local socket, restart CUPS and start CUPSpot with `--port 631` (as root or with `CAP_NET_BIND_SERVICE`).
+
+## Limits
+
+- In the 2024 attack a vulnerable cups-browsed connects *out* to the attacker, so that attack does not pass through this listener. CUPSpot sees scanners, print clients and tools that send the same attributes to a print server.
+- CUPS normally offers TLS on its port. CUPSpot resets TLS connections, as a CUPS server does that has no certificate and may not create one.
+- The web interface is always shown as switched off.
+
+## Tests
 
 ```bash
-python3 cupspot.py 127.0.0.1
+python3 -m unittest discover tests
 ```
 
+## Changes
 
-
-
-
-   
+**1.1.0** (December 2026)
+- The exploit check parses the request instead of failing with a `TypeError`, so alerts are written.
+- Requests get CUPS answers over HTTP/1.1; before, every POST got an empty `HTTP/1.0 200` and GET a Python error page.
+- Requests without a `Content-Length` are answered, chunked bodies are read, connections are served in parallel with limits.
+- Plausible queue name, device and location; one queue that is kept across restarts.
+- `lpinfo` drivers that query printers on the network are no longer chosen.
+- New options `--port`, `--state`, `--new-queue` and `--requests`.
+- The optional `TARGET_HOST` argument is gone: CUPSpot only listens and no longer sends a browsing packet to another host.
